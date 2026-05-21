@@ -120,7 +120,6 @@ Sistemul include:
   - `GET /api/task/{id}/result` – rezultat task (JSON)
   - `DELETE /api/task/{id}` – anulare task
   - `GET /api/stats` – statistici server
-- Testare cu `curl` sau Postman
 
 ### Socket-uri neconectate pentru Admin
 - Clientul administrativ folosește `SOCK_DGRAM` (UNIX datagram)
@@ -130,13 +129,6 @@ Sistemul include:
 - Thread separat verifică la fiecare 15 secunde sesiunile inactive > 60 secunde
 - Sesiunile expirate sunt eliminate automat, socket-urile sunt închise
 
-### Procese copil (fork test)
-- Comanda `PROCESSES` din admin creează un proces copil care rulează 5 secunde
-- Demonstrează utilizarea `fork()`, `wait()` și actualizarea statisticilor
-
-### Captură și analiză Wireshark
-- Se va realiza o captură a traficului pe porturile 18081 (protocol binar) și 8080 (HTTP)
-- Se va analiza structura mesajelor, corelarea `requestID`, transferul chunked și notificările asincrone
 
 ## Tehnologii utilizate
 - C (POSIX)
