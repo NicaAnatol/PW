@@ -129,7 +129,9 @@ Sistemul include:
 - Thread separat verifică la fiecare 15 secunde sesiunile inactive > 60 secunde
 - Sesiunile expirate sunt eliminate automat, socket-urile sunt închise
 
-
+### Testare api
+- Client python py_client_api.py pentru testare api
+- Script bash separat pentru testare api test_api.sh
 ## Tehnologii utilizate
 - C (POSIX)
 - socket-uri INET și UNIX (inclusiv DGRAM pentru admin)
