@@ -140,7 +140,6 @@ Sistemul include:
 - fork()/wait() (procese)
 - ncurses (interfață admin)
 - GEOS (operații geospațiale, opțional)
-- librării standard: libm, libpthread
 
 ## Compilare și rulare
 ```bash
