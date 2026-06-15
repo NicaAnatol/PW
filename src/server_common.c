@@ -5,6 +5,7 @@
 #include <stdlib.h>               // Pentru functii utilitare, inclusiv getenv()
 #include <sys/inotify.h>
 #include <semaphore.h>
+
 // Structura globala care retine statistici despre activitatea serverului.
 // Accesul concurent este protejat cu mutex.
 extern pthread_barrier_t startup_barrier;
@@ -14,6 +15,7 @@ static pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t monitor_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  monitor_cond  = PTHREAD_COND_INITIALIZER;
 static int server_running = 1; // Flag pentru oprirea graceful
+
 // Lista de sesiuni active ale clientilor conectati.
 // next_session_id este folosit pentru generarea unui ID unic pentru fiecare sesiune noua.
 static client_session_t *sessions = NULL;
@@ -29,6 +31,7 @@ static pthread_mutex_t blacklist_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char blacklist_domains[MAX_BLACKLIST][128];
 static int domain_blacklist_count = 0;
 static pthread_mutex_t domain_blacklist_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 // Timpul de păstrare a task-urilor finalizate (în secunde)
 #define COMPLETED_TASK_LIFETIME 300  // 5 minute
 
@@ -169,6 +172,7 @@ void format_history_response(char *buffer, size_t bufsize) {
     
     pthread_mutex_unlock(&history_mutex);
 }
+
 static void process_uploaded_file(const char *filepath) {
     // Ignoră fișierele .lock și .params
     if (strstr(filepath, ".lock") != NULL || strstr(filepath, ".params") != NULL) {
@@ -268,6 +272,7 @@ static void process_uploaded_file(const char *filepath) {
         log_message(logbuf);
     }
 }
+
 // Formateaza un raspuns text cu statistici despre timpul mediu de executie al comenzilor.
 // Rezultatul este scris in bufferul primit ca parametru.
 void format_avg_time_response(char *buffer, size_t bufsize) {
@@ -498,6 +503,7 @@ static void check_expired_sessions(void) {
     }
     pthread_mutex_unlock(&session_mutex);
 }
+
 // Funcția executată de thread-ul de monitorizare
 void *session_monitor(void *arg) {
     (void)arg;
@@ -522,9 +528,10 @@ void *session_monitor(void *arg) {
     log_message("[MONITOR] Session monitor thread stopped");
     return NULL;
 }
+
 // Thread pentru curățarea task-urilor finalizate vechi
 void *completed_task_cleanup(void *arg) {
-        pthread_barrier_wait(&startup_barrier);
+    pthread_barrier_wait(&startup_barrier);
     (void)arg;
     while (1) {
         sleep(60); // Verifică la fiecare minut
@@ -568,7 +575,6 @@ void *completed_task_cleanup(void *arg) {
     }
     return NULL;
 }
-
 
 
 static void process_outgoing_file(const char *filepath) {
@@ -712,7 +718,7 @@ void *inotify_thread_func(void *arg) {
     close(inotify_fd);
     return NULL;
 }
-// Proceseaza efectiv un task GEO extras din coada.
+
 // Proceseaza efectiv un task GEO extras din coada.
 static void process_task_real(queue_task_t *task) {
     pointMsgType *points = task->points;
@@ -904,6 +910,14 @@ static void process_task_real(queue_task_t *task) {
     snprintf(task->result.show_segments, sizeof(task->result.show_segments), "%d", task->show_segments);
     task->result.ready = 1;
     
+    // =======================================================================
+    // MODIFICARE CRITICĂ: Setăm statusul și end_time ACUM, înainte de a muta 
+    // task-ul în completed_head. Astfel, când inotify_thread vede fișierul CSV, 
+    // va găsi task-ul deja marcat ca finalizat (status == 2) și va trimite notificarea.
+    // =======================================================================
+    task->status = 2;
+    task->end_time = time(NULL);
+    
     // MUTĂ task-ul în completed_head IMEDIAT după calcul (înainte de a scrie CSV-ul)
     pthread_mutex_lock(&completed_mutex);
     task->next = NULL;
@@ -996,8 +1010,8 @@ int queue_add_task_full(const char *filename, int client_id, int sock_fd, int po
     // Initializare campuri de baza pentru task-ul nou
     task->task_id = next_task_id++;
     char debug_id[256];
-snprintf(debug_id, sizeof(debug_id), "[DEBUG] Created task with ID: %d (next will be: %d)", task->task_id, next_task_id);
-log_message(debug_id);
+    snprintf(debug_id, sizeof(debug_id), "[DEBUG] Created task with ID: %d (next will be: %d)", task->task_id, next_task_id);
+    log_message(debug_id);
     task->request_id = request_id;
     strncpy(task->filename, filename, sizeof(task->filename) - 1);
     task->filename[sizeof(task->filename) - 1] = '\0';
@@ -1258,9 +1272,10 @@ void *queue_processor(void *arg) {
         
         process_task_real(task);
         
-        // Marcheaza task-ul ca finalizat si calculeaza durata executiei
-        task->status = 2;
-        task->end_time = time(NULL);
+        // =======================================================================
+        // MODIFICARE: task->status și task->end_time sunt deja setate în process_task_real
+        // Nu le mai setăm aici pentru a evita suprascrierea și a menține logica corectă.
+        // =======================================================================
         
         long exec_time_ms = (task->end_time - task->start_time) * 1000;
         snprintf(logbuf, sizeof(logbuf), "[QUEUE] Task %d completed in %ld ms", 
@@ -1272,16 +1287,7 @@ void *queue_processor(void *arg) {
                  task->task_id, task->filename, task->point_count);
         add_to_history(hist_entry, exec_time_ms);
         
-        // MUTĂ ÎN LISTA DE FINALIZATE
-        pthread_mutex_lock(&completed_mutex);
-        task->next = NULL;
-        if (completed_tail) {
-            completed_tail->next = task;
-            completed_tail = task;
-        } else {
-            completed_head = completed_tail = task;
-        }
-        pthread_mutex_unlock(&completed_mutex);
+        // Task-ul este deja în completed_head (mutat în process_task_real)
     }
     return NULL;
 }
@@ -1317,6 +1323,7 @@ int session_create(const char *username) {
     
     return session_id;
 }
+
 // Verifica daca o sesiune exista si este autentificata.
 int session_validate(int session_id) {
     pthread_mutex_lock(&session_mutex);
@@ -1563,7 +1570,6 @@ int terminate_session(int session_id) {
     return found;
 }
 
-// Adaugă un task pentru un fișier deja salvat pe disc (nu puncte în memorie)
 // Adaugă un task pentru un fișier deja salvat pe disc (nu puncte în memorie)
 int queue_add_task_file(const char *filename, const char *upload_path, int client_id, int sock_fd,
                         const char *bbox, double epsilon, int show_segments,

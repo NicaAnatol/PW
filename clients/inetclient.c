@@ -12,8 +12,12 @@
 #include <errno.h>
 #include <sys/stat.h>        // pentru mkdir
 #include <sys/select.h>
+#include <time.h>
+#include <stdarg.h>
+#include <gtk/gtk.h>
+#include <ncurses.h>
 
-#define MAX_INPUT 256
+#define CLIENT_MAX_INPUT 1024
 #define MAX_POINTS 100000
 #define OPR_LOGIN  10
 #define OPR_CHECK_TASK  20
@@ -30,12 +34,20 @@
 #define OPR_UPLOAD_FILE  50
 #define OPR_DOWNLOAD_FILE 51
 #define OPR_ASYNC_NOTIFY 60 
+
 // Date globale ale clientului curent
 static char current_user[64] = "";   // numele utilizatorului autentificat
 static int session_id = 0;           // ID-ul sesiunii active
 static int sock = -1;                // socket-ul de comunicare cu serverul
 static char server_host[64] = "127.0.0.1";  // Adresa serverului (poate fi suprascrisa)
 static int server_port = 18081;            // Portul serverului (poate fi suprascris)
+
+// Interfata ncurses
+static WINDOW *menu_win = NULL;
+static WINDOW *out_win = NULL;
+static WINDOW *input_win = NULL;
+static int curses_active = 0;
+static int menu_selected = 0;
 
 // Request ID generator
 static int next_request_id = 1;
@@ -50,6 +62,8 @@ typedef struct msgIntType {
     int msg;
 } msgIntType;
 
+ssize_t read_line(int fd, char *buf, size_t size);
+
 typedef struct msgHeaderType {
     int msgSize;    // dimensiunea mesajului
     int clientID;   // ID-ul clientului
@@ -57,8 +71,47 @@ typedef struct msgHeaderType {
     int requestID;  // ID-ul cererii (pentru corelare)
 } msgHeaderType;
 
+void trim(char *s);
+void ui_show_ready_prompt(void);
+int get_next_request_id(void);
+int writeSingleString(int sock, msgHeaderType h, char *str);
+int readSingleInt(int sock, msgIntType *m, int *ret_request_id);
+void ui_log(const char *msg);
+static int recv_all_timeout(int fd, void *buf, size_t len, int timeout_sec);
+static void ui_error_continue(const char *msg);
+
+static int recv_all_timeout(int fd, void *buf, size_t len, int timeout_sec) {
+    char *p = (char *)buf;
+    size_t got = 0;
+
+    while (got < len) {
+        fd_set fds;
+        struct timeval tv;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        tv.tv_sec = timeout_sec;
+        tv.tv_usec = 0;
+
+        int rv = select(fd + 1, &fds, NULL, NULL, &tv);
+        if (rv <= 0) {
+            errno = (rv == 0) ? ETIMEDOUT : errno;
+            return -1;
+        }
+
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n <= 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static void ui_error_continue(const char *msg) {
+    char out[512];
+    snprintf(out, sizeof(out), "EROARE: %s\n\nPoti continua: alege alta optiune din meniul din stanga.", msg);
+    ui_log(out);
+}
+
 int peekMsgHeader(int sock, msgHeaderType *h) {
-    // Timeout mai lung pentru permit server să trimită
     struct timeval tv = {0, 500000};  // 500ms timeout
     fd_set fds;
     FD_ZERO(&fds);
@@ -82,7 +135,7 @@ int peekMsgHeader(int sock, msgHeaderType *h) {
     
     return 0;
 }
-// Funcția care consumă notificările asincrone din buffer (string, nu int)
+
 void consume_async_notifications(int sock) {
     while (1) {
         struct timeval tv = {0, 0};
@@ -90,21 +143,19 @@ void consume_async_notifications(int sock) {
         FD_ZERO(&fds);
         FD_SET(sock, &fds);
         
-        // Verifică cu timeout 0 dacă sunt date disponibile
         if (select(sock + 1, &fds, NULL, NULL, &tv) <= 0) {
-            break;  // Nici o notificare în coadă
+            break;
         }
         
         msgHeaderType h;
         if (peekMsgHeader(sock, &h) != 0) {
-            break;  // Eroare la peek
+            break;
         }
         
         if (h.opID != OPR_ASYNC_NOTIFY) {
-            break;  // Nu e notificare, e alt mesaj
+            break;
         }
         
-        // E o notificare - consumă-o complet
         char header[16];
         ssize_t n = recv(sock, header, 16, 0);
         if (n != 16) break;
@@ -133,10 +184,180 @@ void consume_async_notifications(int sock) {
         free(str);
     }
 }
-//writeSingleString with request_id (16 bytes header + 4 bytes length + content)
+
+void ui_log(const char *msg) {
+    if (!curses_active || !out_win) {
+        write(STDOUT_FILENO, msg, strlen(msg));
+        return;
+    }
+    werase(out_win);
+    box(out_win, 0, 0);
+    mvwprintw(out_win, 0, 2, " Raspuns server / output ");
+    int row = 1, col = 2;
+    for (const char *p = msg; *p && row < getmaxy(out_win) - 1; p++) {
+        if (*p == '\n') { row++; col = 2; continue; }
+        if (col >= getmaxx(out_win) - 2) { row++; col = 2; }
+        if (row < getmaxy(out_win) - 1) mvwaddch(out_win, row, col++, *p);
+    }
+    wrefresh(out_win);
+}
+
+static void ui_menu_item(int row, int idx, const char *key, const char *text) {
+    if (!curses_active || !menu_win) return;
+    if (idx == menu_selected) wattron(menu_win, A_REVERSE);
+    mvwprintw(menu_win, row, 2, " %-3s %-21s", key, text);
+    if (idx == menu_selected) wattroff(menu_win, A_REVERSE);
+}
+
+void ui_draw_menu(void) {
+    if (!curses_active || !menu_win) return;
+    werase(menu_win);
+    box(menu_win, 0, 0);
+    mvwprintw(menu_win, 0, 2, " GEO CLIENT ");
+
+    mvwprintw(menu_win, 1, 2, "User: %s", current_user[0] ? current_user : "-");
+    mvwprintw(menu_win, 2, 2, "Navigare: ↑/↓ sau j/k");
+    mvwprintw(menu_win, 3, 2, "Enter = selecteaza");
+
+    if (!current_user[0]) {
+        ui_menu_item(5, 0, "1", "Login");
+        ui_menu_item(6, 1, "2", "Register");
+        ui_menu_item(7, 2, "q", "Iesire");
+    } else {
+        ui_menu_item(5, 0, "u", "Upload fisier");
+        ui_menu_item(6, 1, "s", "Status task");
+        ui_menu_item(7, 2, "r", "Result task");
+        ui_menu_item(8, 3, "c", "Cancel task");
+        ui_menu_item(9, 4, "d", "Download task");
+        ui_menu_item(10, 5, "h", "Help");
+        ui_menu_item(11, 6, "q", "Iesire");
+    }
+
+    mvwprintw(menu_win, getmaxy(menu_win) - 3, 2, "Taste directe merg si ele");
+    mvwprintw(menu_win, getmaxy(menu_win) - 2, 2, "Ex: u, s, r, c, d, q");
+    wrefresh(menu_win);
+}
+
+void ui_init(void) {
+    initscr();
+    cbreak();
+    noecho();
+    keypad(stdscr, TRUE);
+    curs_set(1);
+    int h, w;
+    getmaxyx(stdscr, h, w);
+    menu_win = newwin(h - 3, 30, 0, 0);
+    out_win = newwin(h - 3, w - 30, 0, 30);
+    input_win = newwin(3, w, h - 3, 0);
+    keypad(input_win, TRUE);
+    keypad(menu_win, TRUE);
+    keypad(out_win, TRUE);
+    scrollok(out_win, TRUE);
+    curses_active = 1;
+    ui_draw_menu();
+    ui_log("Conectat. Alege 1 pentru login sau 2 pentru register.");
+}
+
+void ui_shutdown(void) {
+    if (curses_active) {
+        endwin();
+        curses_active = 0;
+    }
+}
+
+void ui_show_ready_prompt(void) {
+    if (!curses_active || !input_win) return;
+    werase(input_win);
+    box(input_win, 0, 0);
+    mvwprintw(input_win, 1, 2, "Foloseste sagetile si Enter sau tastele directe: 1 2 u s r c d h q");
+    wrefresh(input_win);
+    wmove(menu_win, 1, 1);
+    wrefresh(menu_win);
+}
+
+void ui_get_input(const char *prompt, char *buf, size_t size) {
+    if (!curses_active || !input_win) {
+        write(STDOUT_FILENO, prompt, strlen(prompt));
+        read_line(STDIN_FILENO, buf, size);
+        trim(buf);
+        return;
+    }
+    werase(input_win);
+    box(input_win, 0, 0);
+    mvwprintw(input_win, 1, 2, "%s", prompt);
+    wrefresh(input_win);
+    echo();
+    curs_set(1);
+    wgetnstr(input_win, buf, (int)size - 1);
+    noecho();
+    trim(buf);
+
+    werase(input_win);
+    box(input_win, 0, 0);
+    wrefresh(input_win);
+}
+
+int do_login_values(int sock, const char *user, const char *pass) {
+    msgHeaderType h;
+    h.clientID = 0;
+    h.opID = OPR_LOGIN;
+    h.requestID = get_next_request_id();
+    int sent_req = h.requestID;
+    char u[64], p[64];
+    snprintf(u, sizeof(u), "%s", user);
+    snprintf(p, sizeof(p), "%s", pass);
+    writeSingleString(sock, h, u);
+    writeSingleString(sock, h, p);
+    msgIntType m;
+    int recv_req;
+    readSingleInt(sock, &m, &recv_req);
+    if (recv_req != sent_req) ui_log("Warning: request_id mismatch la login");
+    if (m.msg > 0) {
+        session_id = m.msg;
+        strncpy(current_user, user, sizeof(current_user) - 1);
+        current_user[sizeof(current_user) - 1] = '\0';
+        char out[256];
+        snprintf(out, sizeof(out), "Autentificare reusita!\nUser: %s\nSession ID: %d", current_user, session_id);
+        ui_log(out);
+        ui_draw_menu();
+        return 1;
+    }
+    ui_log("Autentificare esuata!");
+    return 0;
+}
+
+int do_register_values(int sock, const char *user, const char *pass) {
+    msgHeaderType h;
+    h.clientID = 0;
+    h.opID = OPR_REGISTER;
+    h.requestID = get_next_request_id();
+    int sent_req = h.requestID;
+    char u[64], p[64];
+    snprintf(u, sizeof(u), "%s", user);
+    snprintf(p, sizeof(p), "%s", pass);
+    writeSingleString(sock, h, u);
+    writeSingleString(sock, h, p);
+    msgIntType m;
+    int recv_req;
+    readSingleInt(sock, &m, &recv_req);
+    if (recv_req != sent_req) ui_log("Warning: request_id mismatch la register");
+    if (m.msg > 0) {
+        session_id = m.msg;
+        strncpy(current_user, user, sizeof(current_user) - 1);
+        current_user[sizeof(current_user) - 1] = '\0';
+        char out[256];
+        snprintf(out, sizeof(out), "Cont creat cu succes!\nUser: %s\nSession ID: %d", current_user, session_id);
+        ui_log(out);
+        ui_draw_menu();
+        return 1;
+    }
+    ui_log("Eroare la creare cont!");
+    return 0;
+}
+
 int writeSingleString(int sock, msgHeaderType h, char *str) {
     int str_len = strlen(str);
-    int total_len = 16 + 4 + str_len;  // header 16 + length 4 + content
+    int total_len = 16 + 4 + str_len;
     char *buffer = malloc(total_len);
     if (!buffer) return -1;
     
@@ -156,94 +377,113 @@ int writeSingleString(int sock, msgHeaderType h, char *str) {
     return 0;
 }
 
-
-
-// read_single_string – citeste string fara consum de notificari
 char* read_single_string(int sock, int *ret_request_id) {
-    char header[16];
-    ssize_t received = 0;
-    while (received < 16) {
-        ssize_t n = recv(sock, header + received, 16 - received, 0);
-        if (n <= 0) return NULL;
-        received += n;
-    }
-    
-    if (ret_request_id) {
-        *ret_request_id = ntohl(*(int*)(header + 12));
-    }
-    
-    char len_buf[4];
-    received = 0;
-    while (received < 4) {
-        ssize_t n = recv(sock, len_buf + received, 4 - received, 0);
-        if (n <= 0) return NULL;
-        received += n;
-    }
-    
-    int str_len = ntohl(*(int*)len_buf);
-    
-    char dbg[256];
-    snprintf(dbg, sizeof(dbg), "[DEBUG] read_single_string: str_len=%d, request_id=%d\n", str_len, ret_request_id ? *ret_request_id : -1);
-    write(STDOUT_FILENO, dbg, strlen(dbg));
-    
-    if (str_len <= 0 || str_len > 65536) return NULL;
-    
-    char *str = malloc(str_len + 1);
-    if (!str) return NULL;
-    
-    received = 0;
-    while (received < str_len) {
-        ssize_t n = recv(sock, str + received, str_len - received, 0);
-        if (n <= 0) {
-            free(str);
+    while (1) {
+        char header[16];
+        if (recv_all_timeout(sock, header, sizeof(header), 3) != 0) {
+            ui_error_continue("serverul nu a raspuns la timp");
             return NULL;
         }
-        received += n;
-    }
-    
-    str[str_len] = '\0';
-    return str;
-}
 
+        int op_id = ntohl(((int*)header)[2]);
+        int req_id = ntohl(((int*)header)[3]);
+
+        char len_buf[4];
+        if (recv_all_timeout(sock, len_buf, sizeof(len_buf), 3) != 0) {
+            ui_error_continue("raspuns incomplet");
+            return NULL;
+        }
+
+        int str_len = ntohl(*(int*)len_buf);
+        if (str_len <= 0 || str_len > 65536) {
+            ui_error_continue("raspuns invalid");
+            return NULL;
+        }
+
+        char *str = malloc(str_len + 1);
+        if (!str) return NULL;
+
+        if (recv_all_timeout(sock, str, str_len, 3) != 0) {
+            free(str);
+            ui_error_continue("serverul nu a trimis rezultatul complet");
+            return NULL;
+        }
+        str[str_len] = '\0';
+
+        if (op_id == OPR_ASYNC_NOTIFY) {
+            int task_id = atoi(str);
+            char msg[256];
+            snprintf(msg, sizeof(msg), "\n[ASYNC] Task %d completed.\n", task_id);
+            ui_log(msg);
+            free(str);
+            continue;
+        }
+
+        if (ret_request_id) *ret_request_id = req_id;
+        return str;
+    }
+}
 
 int readSingleInt(int sock, msgIntType *m, int *ret_request_id) {
-    char buffer[20];
-    ssize_t received = 0;
-    while (received < 20) {
-        ssize_t n = recv(sock, buffer + received, 20 - received, 0);
-        if (n <= 0) {
-            m->msg = -1;
+    while (1) {
+        char header[16];
+        if (recv_all_timeout(sock, header, sizeof(header), 3) != 0) {
+            if (m) m->msg = -1;
+            ui_error_continue("serverul nu a raspuns la timp");
             return -1;
         }
-        received += n;
+
+        int op_id = ntohl(((int*)header)[2]);
+        int req_id = ntohl(((int*)header)[3]);
+
+        if (op_id == OPR_ASYNC_NOTIFY) {
+            char len_buf[4];
+            if (recv_all_timeout(sock, len_buf, sizeof(len_buf), 3) != 0) return -1;
+            int str_len = ntohl(*(int*)len_buf);
+            if (str_len > 0 && str_len <= 65536) {
+                char *str = malloc(str_len + 1);
+                if (str) {
+                    if (recv_all_timeout(sock, str, str_len, 3) == 0) {
+                        str[str_len] = '\0';
+                        int task_id = atoi(str);
+                        char msg[256];
+                        snprintf(msg, sizeof(msg), "\n[ASYNC] Task %d completed.\n", task_id);
+                        ui_log(msg);
+                    }
+                    free(str);
+                }
+            }
+            continue;
+        }
+
+        char payload[4];
+        if (recv_all_timeout(sock, payload, sizeof(payload), 3) != 0) {
+            if (m) m->msg = -1;
+            ui_error_continue("raspuns incomplet");
+            return -1;
+        }
+
+        if (ret_request_id) *ret_request_id = req_id;
+        if (m) m->msg = ntohl(*(int*)payload);
+        return 0;
     }
-    if (ret_request_id) {
-        *ret_request_id = ntohl(((int*)buffer)[3]);
-    }
-    m->msg = ntohl(((int*)buffer)[4]);
-    
-    char dbg[256];
-    snprintf(dbg, sizeof(dbg), "[DEBUG] readSingleInt: value=%d, request_id=%d\n", m->msg, ret_request_id ? *ret_request_id : -1);
-    write(STDOUT_FILENO, dbg, strlen(dbg));
-    
-    return 0;
 }
 
-// writeSingleInt with request_id (16 bytes header + 4 bytes payload)
 int writeSingleInt(int sock, msgHeaderType h, int value) {
-    char buffer[20];  // 16 bytes header + 4 bytes payload
+    char buffer[20];
     int *parts = (int*)buffer;
     
-    parts[0] = htonl(16);           // msgSize
-    parts[1] = htonl(h.clientID);   // clientID
-    parts[2] = htonl(h.opID);       // opID
-    parts[3] = htonl(h.requestID);  // requestID
-    parts[4] = htonl(value);        // payload
+    parts[0] = htonl(16);
+    parts[1] = htonl(h.clientID);
+    parts[2] = htonl(h.opID);
+    parts[3] = htonl(h.requestID);
+    parts[4] = htonl(value);
     
     ssize_t sent = send(sock, buffer, sizeof(buffer), 0);
     if (sent != sizeof(buffer)) return -1;
     return 0;
 }
+
 void check_async_notifications(int sock) {
     struct timeval tv = {0, 0};
     fd_set fds;
@@ -262,11 +502,9 @@ void check_async_notifications(int sock) {
                 snprintf(dbg, sizeof(dbg), "[DEBUG] Processing ASYNC_NOTIFY\n");
                 write(STDOUT_FILENO, dbg, strlen(dbg));
                 
-                // Consumă header-ul (16 bytes)
                 char header[16];
                 recv(sock, header, 16, 0);
                 
-                // Citește lungimea stringului
                 char len_buf[4];
                 recv(sock, len_buf, 4, 0);
                 int str_len = ntohl(*(int*)len_buf);
@@ -274,7 +512,6 @@ void check_async_notifications(int sock) {
                 snprintf(dbg, sizeof(dbg), "[DEBUG] ASYNC str_len=%d\n", str_len);
                 write(STDOUT_FILENO, dbg, strlen(dbg));
                 
-                // Citește conținutul
                 if (str_len > 0 && str_len <= 256) {
                     char *str = malloc(str_len + 1);
                     if (str) {
@@ -294,6 +531,7 @@ void check_async_notifications(int sock) {
         }
     }
 }
+
 int get_next_request_id(void) {
     pthread_mutex_lock(&request_mutex);
     int id = next_request_id++;
@@ -301,7 +539,6 @@ int get_next_request_id(void) {
     return id;
 }
 
-// Elimina spatiile si newline-urile de la inceputul si sfarsitul unui string
 void trim(char *s) {
     if (!s) return;
     char *start = s;
@@ -321,7 +558,6 @@ void trim(char *s) {
     if (start != s) memmove(s, start, strlen(start) + 1);
 }
 
-// Citeste o linie dintr-un descriptor de fisier (ex: stdin)
 ssize_t read_line(int fd, char *buf, size_t size) {
     ssize_t i = 0;
     char c;
@@ -336,7 +572,6 @@ ssize_t read_line(int fd, char *buf, size_t size) {
     return i;
 }
 
-// Parseaza un fisier CSV de forma "lat,lon" pe fiecare linie
 int parse_csv(const char *filename, pointMsgType **points) {
     int fd = open(filename, O_RDONLY);
     if (fd < 0) return -1;
@@ -879,7 +1114,7 @@ void cancel_task_client(int task_id) {
 }
 
 void download_task_result(int task_id) {
-        consume_async_notifications(sock);
+    consume_async_notifications(sock);
     char debug[1024];
     
     snprintf(debug, sizeof(debug), "[DEBUG] download_task_result called for task_id=%d\n", task_id);
@@ -898,7 +1133,6 @@ void download_task_result(int task_id) {
     snprintf(debug, sizeof(debug), "[DEBUG] Waiting for filename from server...\n");
     write(STDOUT_FILENO, debug, strlen(debug));
     
-    // Primește numele fișierului
     int recv_req;
     char *filename = read_single_string(sock, &recv_req);
     
@@ -913,7 +1147,6 @@ void download_task_result(int task_id) {
     snprintf(debug, sizeof(debug), "[DEBUG] Filename content: '%s', length=%zu\n", filename, strlen(filename));
     write(STDOUT_FILENO, debug, strlen(debug));
     
-    // Primește dimensiunea
     snprintf(debug, sizeof(debug), "[DEBUG] Waiting for file size from server...\n");
     write(STDOUT_FILENO, debug, strlen(debug));
     
@@ -924,14 +1157,12 @@ void download_task_result(int task_id) {
     snprintf(debug, sizeof(debug), "[DEBUG] Received file_size=%zu, recv_req=%d\n", file_size, recv_req);
     write(STDOUT_FILENO, debug, strlen(debug));
     
-    // Verifică dacă avem nume de fișier valid
     if (strlen(filename) == 0) {
         write(STDERR_FILENO, "Eroare: nume fisier gol primit de la server\n", 43);
         free(filename);
         return;
     }
     
-    // Creează directorul download/ dacă nu există
     mkdir("download", 0755);
     
     char output_path[512];
@@ -953,7 +1184,6 @@ void download_task_result(int task_id) {
     snprintf(debug, sizeof(debug), "[DEBUG] Opened output file: %s, fd=%d\n", output_path, out_fd);
     write(STDOUT_FILENO, debug, strlen(debug));
     
-    // Primește chunk-uri și scrie în fișier
     char chunk[8192];
     size_t received = 0;
     int error = 0;
@@ -1114,7 +1344,6 @@ int upload_raw_file(const char *filename, const char *bbox, double epsilon,
     (void)sent_req;
     write(STDOUT_FILENO, "[CLIENT] Waiting for task_id from server...\n", 43);
     
-    // Buclă care citește mesaje cu retry logic
     int task_id = -1;
     int retries = 0;
     while (task_id == -1 && retries < 50) {
@@ -1122,14 +1351,12 @@ int upload_raw_file(const char *filename, const char *bbox, double epsilon,
         
         msgHeaderType h;
         if (peekMsgHeader(sock, &h) != 0) {
-            // Timeout - retry cu small delay
-            struct timespec ts = {0, 50000000};  // 50ms
+            struct timespec ts = {0, 50000000};
             nanosleep(&ts, NULL);
             continue;
         }
         
         if (h.opID == OPR_ASYNC_NOTIFY) {
-            // Consumă notificarea complet
             char header[16];
             ssize_t n = recv(sock, header, 16, 0);
             if (n != 16) {
@@ -1177,7 +1404,6 @@ int upload_raw_file(const char *filename, const char *bbox, double epsilon,
         }
         
         if (h.opID == OPR_UPLOAD_FILE) {
-            // Acesta e răspunsul așteptat - citește task_id
             msgIntType task_id_msg;
             int recv_req;
             readSingleInt(sock, &task_id_msg, &recv_req);
@@ -1185,7 +1411,6 @@ int upload_raw_file(const char *filename, const char *bbox, double epsilon,
             break;
         }
         
-        // Mesaj neașteptat - consumă-l indiferent
         char dump[1024];
         ssize_t n = recv(sock, dump, (h.msgSize > 1024) ? 1024 : h.msgSize, 0);
         if (n <= 0) {
@@ -1202,11 +1427,10 @@ int upload_raw_file(const char *filename, const char *bbox, double epsilon,
     if (task_id == 0) {
         write(STDOUT_FILENO, "\n[INFO] File uploaded successfully. Waiting for async notification...\n", 65);
         
-        // Așteaptă activ notificarea asincronă (maxim 5 secunde)
         int notified = 0;
         int wait_ms = 0;
         while (!notified && wait_ms < 5000) {
-            struct timeval tv = {0, 1000000};  // 100ms
+            struct timeval tv = {0, 1000000};
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(sock, &fds);
@@ -1214,7 +1438,6 @@ int upload_raw_file(const char *filename, const char *bbox, double epsilon,
             if (select(sock + 1, &fds, NULL, NULL, &tv) > 0) {
                 msgHeaderType h;
                 if (peekMsgHeader(sock, &h) == 0 && h.opID == OPR_ASYNC_NOTIFY) {
-                    // Consumă notificarea
                     char header[16];
                     recv(sock, header, 16, 0);
                     char len_buf[4];
@@ -1257,7 +1480,7 @@ int upload_raw_file(const char *filename, const char *bbox, double epsilon,
 }
 
 void shell_loop(void) {
-    char line[MAX_INPUT];
+    char line[CLIENT_MAX_INPUT];
     
     while (1) {
         consume_async_notifications(sock);
@@ -1468,71 +1691,713 @@ void print_instructions(void) {
     write(STDOUT_FILENO, instructions, strlen(instructions));
 }
 
-int main(int argc, char *argv[]) {
-    char input[16];
-    int authenticated = 0;
-    int choice;
+/* ======================== INTERFATA VIZUALA GTK ======================== */
+
+static GtkWidget *g_user_entry = NULL;
+static GtkWidget *g_pass_entry = NULL;
+static GtkWidget *g_file_entry = NULL;
+static GtkWidget *g_task_entry = NULL;
+static GtkTextBuffer *g_output_buffer = NULL;
+static GtkWidget *g_status_label = NULL;
+
+// --- NOILE WIDGET-URI PENTRU OPTIUNI DE PROCESARE ---
+static GtkWidget *g_bbox_entry = NULL;
+static GtkWidget *g_epsilon_entry = NULL;
+static GtkWidget *g_segments_check = NULL;
+static GtkWidget *g_idx1_entry = NULL;
+static GtkWidget *g_idx2_entry = NULL;
+// ----------------------------------------------------
+
+static pthread_mutex_t gtk_network_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static GtkWidget *all_buttons[10];
+static int num_buttons = 0;
+
+static void register_button(GtkWidget *btn) {
+    if (num_buttons < 10) {
+        all_buttons[num_buttons++] = btn;
+    }
+}
+
+static void set_buttons_sensitive(gboolean sensitive) {
+    for (int i = 0; i < num_buttons; i++) {
+        if (all_buttons[i]) {
+            gtk_widget_set_sensitive(all_buttons[i], sensitive);
+        }
+    }
+    while (gtk_events_pending()) gtk_main_iteration();
+}
+
+static void gui_append(const char *text) {
+    if (!g_output_buffer) return;
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(g_output_buffer, &end);
+    gtk_text_buffer_insert(g_output_buffer, &end, text, -1);
+    gtk_text_buffer_insert(g_output_buffer, &end, "\n", -1);
+}
+
+static void gui_appendf(const char *fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    gui_append(buf);
+}
+
+static void gui_clear_output(void) {
+    if (g_output_buffer) {
+        gtk_text_buffer_set_text(g_output_buffer, "", -1);
+    }
+}
+
+static void gui_set_status(const char *text) {
+    if (g_status_label) {
+        gtk_label_set_text(GTK_LABEL(g_status_label), text);
+    }
+}
+
+static int gui_login_values(const char *user, const char *pass) {
+    msgHeaderType h;
+    h.clientID = 0;
+    h.opID = OPR_LOGIN;
+    h.requestID = get_next_request_id();
+
+    int sent_req = h.requestID;
+    char u[64], p[64];
+
+    snprintf(u, sizeof(u), "%s", user);
+    snprintf(p, sizeof(p), "%s", pass);
+
+    writeSingleString(sock, h, u);
+    writeSingleString(sock, h, p);
+
+    msgIntType m;
+    int recv_req = -1;
+    if (readSingleInt(sock, &m, &recv_req) < 0) {
+        gui_append("Eroare: serverul nu a raspuns la login.");
+        return 0;
+    }
+
+    if (recv_req != sent_req) {
+        gui_appendf("Warning: request_id mismatch la login. Sent %d, got %d", sent_req, recv_req);
+    }
+
+    if (m.msg > 0) {
+        session_id = m.msg;
+        strncpy(current_user, user, sizeof(current_user) - 1);
+        current_user[sizeof(current_user) - 1] = '\0';
+
+        gui_appendf("Autentificare reusita! User: %s | Session ID: %d", current_user, session_id);
+        gui_set_status("Autentificat");
+        return 1;
+    }
+
+    gui_append("Autentificare esuata!");
+    gui_set_status("Neautentificat");
+    return 0;
+}
+
+static int gui_register_values(const char *user, const char *pass) {
+    msgHeaderType h;
+    h.clientID = 0;
+    h.opID = OPR_REGISTER;
+    h.requestID = get_next_request_id();
+
+    int sent_req = h.requestID;
+    char u[64], p[64];
+
+    snprintf(u, sizeof(u), "%s", user);
+    snprintf(p, sizeof(p), "%s", pass);
+
+    writeSingleString(sock, h, u);
+    writeSingleString(sock, h, p);
+
+    msgIntType m;
+    int recv_req = -1;
+    if (readSingleInt(sock, &m, &recv_req) < 0) {
+        gui_append("Eroare: serverul nu a raspuns la register.");
+        return 0;
+    }
+
+    if (recv_req != sent_req) {
+        gui_appendf("Warning: request_id mismatch la register. Sent %d, got %d", sent_req, recv_req);
+    }
+
+    if (m.msg > 0) {
+        session_id = m.msg;
+        strncpy(current_user, user, sizeof(current_user) - 1);
+        current_user[sizeof(current_user) - 1] = '\0';
+
+        gui_appendf("Cont creat cu succes! User: %s | Session ID: %d", current_user, session_id);
+        gui_set_status("Autentificat");
+        return 1;
+    }
+
+    gui_append("Eroare la creare cont!");
+    return 0;
+}
+
+static void gui_check_task_status(int task_id) {
+    if (session_id <= 0) {
+        gui_append("Eroare: trebuie sa fii autentificat.");
+        return;
+    }
+
+    msgHeaderType h;
+    h.clientID = session_id;
+    h.opID = OPR_CHECK_TASK;
+    h.requestID = get_next_request_id();
+
+    int sent_req = h.requestID;
+    writeSingleInt(sock, h, task_id);
+
+    int recv_req = -1;
+    char *status = read_single_string(sock, &recv_req);
+    if (status) {
+        if (recv_req != sent_req) {
+            gui_appendf("Warning: request_id mismatch. Sent %d, got %d", sent_req, recv_req);
+        }
+        gui_appendf("Status task %d:\n%s", task_id, status);
+        free(status);
+    } else {
+        gui_append("Eroare la verificarea statusului task-ului.");
+    }
+}
+
+static void gui_get_task_result(int task_id) {
+    if (session_id <= 0) {
+        gui_append("Eroare: trebuie sa fii autentificat.");
+        return;
+    }
+
+    msgHeaderType h;
+    h.clientID = session_id;
+    h.opID = OPR_GET_RESULT;
+    h.requestID = get_next_request_id();
+
+    int sent_req = h.requestID;
+    writeSingleInt(sock, h, task_id);
+
+    int recv_req1 = -1, recv_req2 = -1, recv_req3 = -1;
+    char *total_dist_str = read_single_string(sock, &recv_req1);
+    char *point_cnt_resp = read_single_string(sock, &recv_req2);
+    char *seg_cnt_str = read_single_string(sock, &recv_req3);
+
+    if (!total_dist_str || !point_cnt_resp || !seg_cnt_str) {
+        gui_append("Eroare la primirea rezultatelor.");
+        if (total_dist_str) free(total_dist_str);
+        if (point_cnt_resp) free(point_cnt_resp);
+        if (seg_cnt_str) free(seg_cnt_str);
+        return;
+    }
+
+    if (recv_req1 != sent_req || recv_req2 != sent_req || recv_req3 != sent_req) {
+        gui_append("Warning: request_id mismatch in result.");
+    }
+
+    if (strcmp(total_dist_str, "ERROR: result not ready or task not found") == 0) {
+        gui_append(total_dist_str);
+        free(total_dist_str);
+        free(point_cnt_resp);
+        free(seg_cnt_str);
+        return;
+    }
+
+    double total_distance = atof(total_dist_str);
+    int point_count_resp = atoi(point_cnt_resp);
+    int segment_count = atoi(seg_cnt_str);
+
+    free(total_dist_str);
+    free(point_cnt_resp);
+    free(seg_cnt_str);
+
+    double *segment_distances = NULL;
+    if (segment_count > 0 && segment_count < 10000) {
+        segment_distances = malloc(sizeof(double) * (size_t)segment_count);
+        if (segment_distances) {
+            for (int i = 0; i < segment_count; i++) {
+                int recv_req = -1;
+                char *seg_str = read_single_string(sock, &recv_req);
+                if (seg_str) {
+                    segment_distances[i] = atof(seg_str);
+                    free(seg_str);
+                } else {
+                    segment_distances[i] = 0.0;
+                }
+            }
+        }
+    }
+
+    int recv_req_dir = -1, recv_req_route = -1, recv_req_has = -1, recv_req_show = -1;
+    char *direct_dist_str = read_single_string(sock, &recv_req_dir);
+    char *route_dist_str = read_single_string(sock, &recv_req_route);
+    char *has_req_str = read_single_string(sock, &recv_req_has);
+    char *show_seg_resp = read_single_string(sock, &recv_req_show);
+
+    double direct_distance = direct_dist_str ? atof(direct_dist_str) : 0.0;
+    double route_distance = route_dist_str ? atof(route_dist_str) : 0.0;
+    int has_distance_request = has_req_str ? atoi(has_req_str) : 0;
+    int show_segments_resp = show_seg_resp ? atoi(show_seg_resp) : 0;
+
+    free(direct_dist_str);
+    free(route_dist_str);
+    free(has_req_str);
+    free(show_seg_resp);
+
+    gui_appendf("=== REZULTATE DE LA SERVER (Task %d) ===", task_id);
+    gui_appendf("Puncte: %d", point_count_resp);
+    gui_appendf("Distanta totala: %.2f km", total_distance);
+
+    if (show_segments_resp && segment_count > 0 && segment_distances) {
+        gui_append("=== DISTANTE PE SEGMENTE ===");
+        double total = 0.0;
+        for (int i = 0; i < segment_count; i++) {
+            total += segment_distances[i];
+            double pct = (total > 0) ? (segment_distances[i] / total) * 100 : 0;
+            gui_appendf("Segment %d-%d: %.2f km (%.1f%%)", i + 1, i + 2, segment_distances[i], pct);
+        }
+    }
+
+    if (has_distance_request) {
+        gui_append("=== DISTANTA INTRE PUNCTE ===");
+        gui_appendf("Distanta directa: %.2f km", direct_distance);
+        gui_appendf("Distanta pe traseu: %.2f km", route_distance);
+    }
+
+    if (segment_distances) free(segment_distances);
+}
+
+// --- NOUA FUNCTIE: gui_upload_geo_file ---
+// Aceasta parseaza fisierul local si trimite punctele prin OPR_UPLOAD_GEO,
+// asigurand ca parametrii (BBox, Epsilon, Segmente) sunt salvati corect pe server.
+static int gui_upload_geo_file(const char *filename, const char *bbox, double epsilon,
+                               int show_segments, int dist_idx1, int dist_idx2) {
+    if (session_id <= 0) {
+        gui_append("Eroare: trebuie sa fii autentificat.");
+        return -1;
+    }
+
+    int point_count = 0;
+    pointMsgType *points = NULL;
     
+    const char *ext = strrchr(filename, '.');
+    if (ext) {
+        if (strcmp(ext, ".gpx") == 0 || strcmp(ext, ".GPX") == 0) {
+            point_count = parse_gpx(filename, &points);
+        } else if (strcmp(ext, ".geojson") == 0 || strcmp(ext, ".json") == 0) {
+            point_count = parse_geojson(filename, &points);
+        } else {
+            point_count = parse_csv(filename, &points);
+        }
+    } else {
+        point_count = parse_csv(filename, &points);
+    }
+    
+    if (point_count <= 0) {
+        gui_appendf("Eroare: nu s-au putut citi punctele din %s", filename);
+        return -1;
+    }
+    
+    gui_appendf("Au fost citite %d puncte din %s", point_count, filename);
+
+    msgHeaderType h;
+    char bbox_str[128] = "";
+    char epsilon_str[32] = "";
+    char segments_str[8] = "";
+    char dist1_str[16] = "", dist2_str[16] = "";
+    
+    h.clientID = session_id;
+    h.opID = OPR_UPLOAD_GEO;
+    h.requestID = get_next_request_id();
+    int sent_req = h.requestID;
+    
+    char fname[256];
+    strncpy(fname, filename, sizeof(fname) - 1);
+    fname[sizeof(fname)-1] = '\0';
+    writeSingleString(sock, h, fname);
+    
+    char point_cnt_str[32];
+    snprintf(point_cnt_str, sizeof(point_cnt_str), "%d", point_count);
+    writeSingleString(sock, h, point_cnt_str);
+    
+    if (bbox) snprintf(bbox_str, sizeof(bbox_str), "%s", bbox);
+    writeSingleString(sock, h, bbox_str);
+    
+    if (epsilon > 0) snprintf(epsilon_str, sizeof(epsilon_str), "%.6f", epsilon);
+    writeSingleString(sock, h, epsilon_str);
+    
+    snprintf(segments_str, sizeof(segments_str), "%d", show_segments);
+    writeSingleString(sock, h, segments_str);
+    
+    snprintf(dist1_str, sizeof(dist1_str), "%d", dist_idx1);
+    snprintf(dist2_str, sizeof(dist2_str), "%d", dist_idx2);
+    writeSingleString(sock, h, dist1_str);
+    writeSingleString(sock, h, dist2_str);
+    
+    for (int i = 0; i < point_count; i++) {
+        char coord_str[64];
+        snprintf(coord_str, sizeof(coord_str), "%.6f,%.6f", points[i].lat, points[i].lon);
+        writeSingleString(sock, h, coord_str);
+    }
+    
+    gui_appendf("Am trimis %d puncte. Aștept Task ID...", point_count);
+    
+    msgIntType task_id_msg;
+    int recv_req;
+    if (readSingleInt(sock, &task_id_msg, &recv_req) < 0) {
+        gui_append("Eroare la primirea Task ID-ului.");
+        free(points);
+        return -1;
+    }
+    
+    if (recv_req != sent_req) {
+        gui_appendf("Warning: request_id mismatch! Sent %d, got %d", sent_req, recv_req);
+    }
+    
+    int task_id = task_id_msg.msg;
+    
+    gui_appendf("=== UPLOAD INITIAT ===");
+    gui_appendf("Task ID: %d", task_id);
+    gui_append("Folositi 'Status task' pentru a verifica progresul");
+    gui_append("Folositi 'Result task' pentru a obtine rezultatele cand task-ul este finalizat");
+    
+    free(points);
+    return task_id;
+}
+
+static int gui_get_task_id(void) {
+    const char *txt = gtk_entry_get_text(GTK_ENTRY(g_task_entry));
+    int task_id = atoi(txt);
+    if (task_id <= 0) {
+        gui_append("Eroare: introdu un Task ID valid, de exemplu 1.");
+        return -1;
+    }
+    return task_id;
+}
+
+static void on_login_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    (void)user_data;
+    pthread_mutex_lock(&gtk_network_mutex);
+    set_buttons_sensitive(FALSE);
+
+    const char *user = gtk_entry_get_text(GTK_ENTRY(g_user_entry));
+    const char *pass = gtk_entry_get_text(GTK_ENTRY(g_pass_entry));
+
+    if (!user || !*user || !pass || !*pass) {
+        gui_append("Completeaza utilizatorul si parola.");
+    } else {
+        gui_login_values(user, pass);
+    }
+
+    set_buttons_sensitive(TRUE);
+    pthread_mutex_unlock(&gtk_network_mutex);
+}
+
+static void on_register_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    (void)user_data;
+    pthread_mutex_lock(&gtk_network_mutex);
+    set_buttons_sensitive(FALSE);
+
+    const char *user = gtk_entry_get_text(GTK_ENTRY(g_user_entry));
+    const char *pass = gtk_entry_get_text(GTK_ENTRY(g_pass_entry));
+
+    if (!user || !*user || !pass || !*pass) {
+        gui_append("Completeaza utilizatorul si parola.");
+    } else {
+        gui_register_values(user, pass);
+    }
+
+    set_buttons_sensitive(TRUE);
+    pthread_mutex_unlock(&gtk_network_mutex);
+}
+
+static void on_upload_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    (void)user_data;
+    pthread_mutex_lock(&gtk_network_mutex);
+    set_buttons_sensitive(FALSE);
+
+    const char *file = gtk_entry_get_text(GTK_ENTRY(g_file_entry));
+
+    if (!file || !*file) {
+        gui_append("Introdu numele fisierului, ex: test.geojson");
+    } else {
+        const char *bbox_text = gtk_entry_get_text(GTK_ENTRY(g_bbox_entry));
+        const char *eps_text = gtk_entry_get_text(GTK_ENTRY(g_epsilon_entry));
+        gboolean seg_checked = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_segments_check));
+        const char *idx1_text = gtk_entry_get_text(GTK_ENTRY(g_idx1_entry));
+        const char *idx2_text = gtk_entry_get_text(GTK_ENTRY(g_idx2_entry));
+
+        double epsilon = -1.0;
+        if (eps_text && *eps_text) {
+            epsilon = atof(eps_text);
+        }
+
+        int dist_idx1 = 0, dist_idx2 = 0;
+        if (idx1_text && *idx1_text) dist_idx1 = atoi(idx1_text);
+        if (idx2_text && *idx2_text) dist_idx2 = atoi(idx2_text);
+
+        // FOLOSIM gui_upload_geo_file pentru a asigura trimiterea corecta a parametrilor
+        gui_upload_geo_file(file, bbox_text, epsilon, seg_checked ? 1 : 0, dist_idx1, dist_idx2);
+    }
+
+    set_buttons_sensitive(TRUE);
+    pthread_mutex_unlock(&gtk_network_mutex);
+}
+
+static void on_status_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    (void)user_data;
+    pthread_mutex_lock(&gtk_network_mutex);
+    set_buttons_sensitive(FALSE);
+
+    int task_id = gui_get_task_id();
+    if (task_id > 0) gui_check_task_status(task_id);
+
+    set_buttons_sensitive(TRUE);
+    pthread_mutex_unlock(&gtk_network_mutex);
+}
+
+static void on_result_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    (void)user_data;
+    pthread_mutex_lock(&gtk_network_mutex);
+    set_buttons_sensitive(FALSE);
+
+    int task_id = gui_get_task_id();
+    if (task_id > 0) gui_get_task_result(task_id);
+
+    set_buttons_sensitive(TRUE);
+    pthread_mutex_unlock(&gtk_network_mutex);
+}
+
+static void on_download_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    (void)user_data;
+    pthread_mutex_lock(&gtk_network_mutex);
+    set_buttons_sensitive(FALSE);
+
+    int task_id = gui_get_task_id();
+    if (task_id > 0) {
+        gui_appendf("Pornesc download pentru task %d...", task_id);
+        download_task_result(task_id);
+        gui_append("Daca descarcarea a reusit, fisierul este in directorul download/.");
+    }
+
+    set_buttons_sensitive(TRUE);
+    pthread_mutex_unlock(&gtk_network_mutex);
+}
+
+static void on_help_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    (void)user_data;
+    gui_append(
+        "Comenzi disponibile:\n"
+        "- Login / Register cu utilizator si parola\n"
+        "- Upload: introdu fisier si bifeaza optiile de procesare\n"
+        "  (BBox, Epsilon Douglas-Peucker, Segmente, Indici distanta)\n"
+        "- Status/Result/Download: introdu Task ID, ex: 1\n"
+        "- Serverul ruleaza pe portul 18081\n"
+        "- Pentru Wireshark: tcp.port == 18081"
+    );
+}
+
+static void on_clear_clicked(GtkButton *button, gpointer user_data) {
+    (void)button;
+    (void)user_data;
+    gui_clear_output();
+}
+
+static void on_window_destroy(GtkWidget *widget, gpointer user_data) {
+    (void)widget;
+    (void)user_data;
+
+    if (sock >= 0) {
+        if (session_id > 0) {
+            msgHeaderType h;
+            h.clientID = session_id;
+            h.opID = OPR_BYE;
+            h.requestID = get_next_request_id();
+            writeSingleInt(sock, h, 0);
+        }
+        close(sock);
+        sock = -1;
+    }
+
+    gtk_main_quit();
+}
+
+static GtkWidget *make_labeled_entry(GtkGrid *grid, const char *label_text, int row, gboolean password) {
+    GtkWidget *label = gtk_label_new(label_text);
+    GtkWidget *entry = gtk_entry_new();
+
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), entry, 1, row, 2, 1);
+
+    if (password) {
+        gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
+        gtk_entry_set_invisible_char(GTK_ENTRY(entry), '*');
+    }
+
+    return entry;
+}
+
+static void activate_gui(GtkApplication *app, gpointer user_data) {
+    (void)user_data;
+
+    GtkWidget *window = gtk_application_window_new(app);
+    gtk_window_set_title(GTK_WINDOW(window), "GeoDS Client GTK");
+    gtk_window_set_default_size(GTK_WINDOW(window), 1000, 750);
+    g_signal_connect(window, "destroy", G_CALLBACK(on_window_destroy), NULL);
+
+    GtkWidget *main_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(main_box), 10);
+    gtk_container_add(GTK_CONTAINER(window), main_box);
+
+    GtkWidget *title = gtk_label_new("GeoDS Client - Interfata vizuala GTK");
+    gtk_widget_set_halign(title, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(main_box), title, FALSE, FALSE, 0);
+
+    g_status_label = gtk_label_new("Neconectat");
+    gtk_widget_set_halign(g_status_label, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(main_box), g_status_label, FALSE, FALSE, 0);
+
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(main_box), content, TRUE, TRUE, 0);
+
+    GtkWidget *left_frame = gtk_frame_new("Control client & Optiuni procesare");
+    gtk_box_pack_start(GTK_BOX(content), left_frame, FALSE, FALSE, 0);
+
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 10);
+    gtk_container_add(GTK_CONTAINER(left_frame), grid);
+
+    g_user_entry = make_labeled_entry(GTK_GRID(grid), "Utilizator:", 0, FALSE);
+    g_pass_entry = make_labeled_entry(GTK_GRID(grid), "Parola:", 1, TRUE);
+
+    GtkWidget *login_btn = gtk_button_new_with_label("Login");
+    GtkWidget *register_btn = gtk_button_new_with_label("Register");
+    gtk_grid_attach(GTK_GRID(grid), login_btn, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), register_btn, 1, 2, 2, 1);
+
+    g_file_entry = make_labeled_entry(GTK_GRID(grid), "Fisier:", 3, FALSE);
+    gtk_entry_set_text(GTK_ENTRY(g_file_entry), "test.geojson");
+
+    // Row 4: Bounding Box
+    GtkWidget *bbox_label = gtk_label_new("BBox (min_lat,max_lat,min_lon,max_lon):");
+    gtk_widget_set_halign(bbox_label, GTK_ALIGN_START);
+    g_bbox_entry = gtk_entry_new();
+    gtk_grid_attach(GTK_GRID(grid), bbox_label, 0, 4, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), g_bbox_entry, 1, 4, 2, 1);
+
+    // Row 5: Epsilon (Simplificare Douglas-Peucker)
+    GtkWidget *eps_label = gtk_label_new("Epsilon (simplificare traseu):");
+    gtk_widget_set_halign(eps_label, GTK_ALIGN_START);
+    g_epsilon_entry = gtk_entry_new();
+    gtk_grid_attach(GTK_GRID(grid), eps_label, 0, 5, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), g_epsilon_entry, 1, 5, 2, 1);
+
+    // Row 6: Checkbox pentru segmente
+    g_segments_check = gtk_check_button_new_with_label("Afișare distanțe pe segmente");
+    gtk_grid_attach(GTK_GRID(grid), g_segments_check, 0, 6, 3, 1);
+
+    // Row 7: Indici pentru distanta intre puncte
+    GtkWidget *idx_label = gtk_label_new("Indici distanță (idx1, idx2):");
+    gtk_widget_set_halign(idx_label, GTK_ALIGN_START);
+    GtkWidget *idx_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    g_idx1_entry = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(g_idx1_entry), 5);
+    g_idx2_entry = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(g_idx2_entry), 5);
+    gtk_box_pack_start(GTK_BOX(idx_box), g_idx1_entry, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(idx_box), g_idx2_entry, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), idx_label, 0, 7, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), idx_box, 1, 7, 2, 1);
+
+    g_task_entry = make_labeled_entry(GTK_GRID(grid), "Task ID:", 8, FALSE);
+    gtk_entry_set_text(GTK_ENTRY(g_task_entry), "1");
+
+    GtkWidget *upload_btn = gtk_button_new_with_label("Upload fisier");
+    GtkWidget *status_btn = gtk_button_new_with_label("Status task");
+    GtkWidget *result_btn = gtk_button_new_with_label("Result task");
+    GtkWidget *download_btn = gtk_button_new_with_label("Download task");
+    GtkWidget *help_btn = gtk_button_new_with_label("Help");
+    GtkWidget *clear_btn = gtk_button_new_with_label("Curata output");
+
+    gtk_grid_attach(GTK_GRID(grid), upload_btn, 0, 9, 3, 1);
+    gtk_grid_attach(GTK_GRID(grid), status_btn, 0, 10, 3, 1);
+    gtk_grid_attach(GTK_GRID(grid), result_btn, 0, 11, 3, 1);
+    gtk_grid_attach(GTK_GRID(grid), download_btn, 0, 12, 3, 1);
+    gtk_grid_attach(GTK_GRID(grid), help_btn, 0, 13, 3, 1);
+    gtk_grid_attach(GTK_GRID(grid), clear_btn, 0, 14, 3, 1);
+
+    register_button(login_btn);
+    register_button(register_btn);
+    register_button(upload_btn);
+    register_button(status_btn);
+    register_button(result_btn);
+    register_button(download_btn);
+
+    g_signal_connect(login_btn, "clicked", G_CALLBACK(on_login_clicked), NULL);
+    g_signal_connect(register_btn, "clicked", G_CALLBACK(on_register_clicked), NULL);
+    g_signal_connect(upload_btn, "clicked", G_CALLBACK(on_upload_clicked), NULL);
+    g_signal_connect(status_btn, "clicked", G_CALLBACK(on_status_clicked), NULL);
+    g_signal_connect(result_btn, "clicked", G_CALLBACK(on_result_clicked), NULL);
+    g_signal_connect(download_btn, "clicked", G_CALLBACK(on_download_clicked), NULL);
+    g_signal_connect(help_btn, "clicked", G_CALLBACK(on_help_clicked), NULL);
+    g_signal_connect(clear_btn, "clicked", G_CALLBACK(on_clear_clicked), NULL);
+
+    GtkWidget *right_frame = gtk_frame_new("Raspuns server / output");
+    gtk_box_pack_start(GTK_BOX(content), right_frame, TRUE, TRUE, 0);
+
+    GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
+    gtk_container_add(GTK_CONTAINER(right_frame), scrolled);
+
+    GtkWidget *text_view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(text_view), FALSE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text_view), GTK_WRAP_WORD_CHAR);
+    gtk_container_add(GTK_CONTAINER(scrolled), text_view);
+    g_output_buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text_view));
+
+    sock = connect_to_server();
+    if (sock < 0) {
+        gui_set_status("Eroare conexiune");
+        gui_appendf("Nu se poate conecta la server la %s:%d", server_host, server_port);
+        gui_append("Porneste serverul cu ./serverds si redeschide clientul.");
+    } else {
+        gui_set_status("Conectat la server");
+        gui_appendf("Conexiune stabilita la %s:%d", server_host, server_port);
+        gui_append("Foloseste Register sau Login, apoi Upload/Status/Result/Download.");
+    }
+
+    gtk_widget_show_all(window);
+}
+
+int main(int argc, char *argv[]) {
     if (argc > 1) {
         strncpy(server_host, argv[1], sizeof(server_host) - 1);
         server_host[sizeof(server_host) - 1] = '\0';
     }
+
     if (argc > 2) {
         server_port = atoi(argv[2]);
         if (server_port <= 0 || server_port > 65535) {
-            write(STDERR_FILENO, "Port invalid. Folositi un port intre 1 si 65535.\n", 48);
+            fprintf(stderr, "Port invalid. Folositi un port intre 1 si 65535.\n");
             return 1;
         }
     }
-    
-    print_instructions();
-    
-    char conn_info[256];
-    snprintf(conn_info, sizeof(conn_info), "Conectare la %s:%d...\n", server_host, server_port);
-    write(STDOUT_FILENO, conn_info, strlen(conn_info));
-    
-    sock = connect_to_server();
-    if (sock < 0) {
-        write(STDERR_FILENO, "Nu se poate conecta la server!\n", 32);
-        return 1;
-    }
-    
-    write(STDOUT_FILENO, "Conexiune stabilita cu succes!\n", 31);
-    
-    while (!authenticated) {
-        print_menu();
-        
-        if (read_line(STDIN_FILENO, input, sizeof(input)) <= 0) continue;
-        choice = atoi(input);
-        
-        switch (choice) {
-            case 1:
-                if (do_login(sock)) {
-                    authenticated = 1;
-                    write(STDOUT_FILENO, "\nBun venit, ", 12);
-                    write(STDOUT_FILENO, current_user, strlen(current_user));
-                    write(STDOUT_FILENO, "!\n", 2);
-                    print_usage();
-                } else {
-                    write(STDERR_FILENO, "Autentificare esuata!\n", 22);
-                }
-                break;
-            case 2:
-                do_register(sock);
-                break;
-            case 3:
-                close(sock);
-                write(STDOUT_FILENO, "La revedere!\n", 13);
-                return 0;
-            default:
-                write(STDERR_FILENO, "Optiune invalida!\n", 18);
-                break;
-        }
-    }
-    
-    shell_loop();
-    
-    char bye[] = "\nClient inchis.\n";
-    write(STDOUT_FILENO, bye, sizeof(bye)-1);
-    return 0;
+
+    GtkApplication *app = gtk_application_new("ro.pcd.geods.client", G_APPLICATION_DEFAULT_FLAGS);
+    g_signal_connect(app, "activate", G_CALLBACK(activate_gui), NULL);
+
+    int status = g_application_run(G_APPLICATION(app), 1, argv);
+    g_object_unref(app);
+
+    return status;
 }

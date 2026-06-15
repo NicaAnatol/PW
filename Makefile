@@ -18,7 +18,7 @@ $(TARGET): $(SRCS)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $^ $(LDFLAGS)
 
 $(CLIENT): $(CLIENT_SRCS)
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $^ $(LDFLAGS)
+	$(CC) $(CFLAGS) $(INCLUDES) $(shell pkg-config --cflags gtk+-3.0) -o $@ $^ $(LDFLAGS) $(shell pkg-config --libs gtk+-3.0) -lncurses
 
 $(ADMIN): $(ADMIN_SRCS)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(LDFLAGS) -lncurses

@@ -1,6 +1,7 @@
 #include "../include/logging.h"   // Pentru functiile de logare, daca sunt necesare in acest modul
 #include "../include/proto.h"     // Pentru structurile de mesaje si functiile/prototipurile protocolului
-
+#include <pthread.h>
+static pthread_mutex_t socket_write_mutex = PTHREAD_MUTEX_INITIALIZER;
 // Citeste fara a consuma din socket header-ul urmatorului mesaj.
 // Se foloseste MSG_PEEK pentru a inspecta header-ul inainte de prelucrarea efectiva.
 msgHeaderType peekMsgHeader(int sock) {
@@ -55,16 +56,18 @@ int readSingleInt(int sock, msgIntType *m) {
 // Header-ul are 4 int-uri: msgSize, clientID, opID, requestID (16 bytes)
 // Urmeaza payload-ul de 4 bytes
 int writeSingleInt(int sock, msgHeaderType h, int i) {
-    char buffer[20];  // 16 bytes header + 4 bytes payload
+    char buffer[20];
     int *parts = (int*)buffer;
+    parts[0] = htonl(16);
+    parts[1] = htonl(h.clientID);
+    parts[2] = htonl(h.opID);
+    parts[3] = htonl(h.requestID);
+    parts[4] = htonl(i);
     
-    parts[0] = htonl(16);           // msgSize
-    parts[1] = htonl(h.clientID);   // clientID
-    parts[2] = htonl(h.opID);       // opID
-    parts[3] = htonl(h.requestID);  // requestID
-    parts[4] = htonl(i);            // payload
-    
+    pthread_mutex_lock(&socket_write_mutex);
     ssize_t nb = send(sock, buffer, sizeof(buffer), 0);
+    pthread_mutex_unlock(&socket_write_mutex);
+    
     if (nb == -1 || nb != sizeof(buffer)) return -1;
     return nb;
 }
@@ -122,22 +125,22 @@ int readSingleString(int sock, msgStringType *str) {
 // Protocolul folosit este: header 16 bytes, apoi lungimea stringului (4 bytes), apoi continutul.
 int writeSingleString(int sock, msgHeaderType h, char *str) {
     int strSize = strlen(str);
-    int total_len = 16 + 4 + strSize;  // header 16 + length 4 + content
+    int total_len = 16 + 4 + strSize;
     char *buffer = malloc(total_len);
     if (!buffer) return -1;
-    
     int *parts = (int*)buffer;
     parts[0] = htonl(total_len);
     parts[1] = htonl(h.clientID);
     parts[2] = htonl(h.opID);
     parts[3] = htonl(h.requestID);
     parts[4] = htonl(strSize);
-    
     memcpy(buffer + 20, str, strSize);
     
+    pthread_mutex_lock(&socket_write_mutex);
     ssize_t nb = send(sock, buffer, total_len, 0);
-    free(buffer);
+    pthread_mutex_unlock(&socket_write_mutex);
     
+    free(buffer);
     if (nb == -1 || nb != total_len) return -1;
     return nb;
 }
